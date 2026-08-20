@@ -5,6 +5,7 @@ import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
+import {Pausable} from "@openzeppelin/contracts/utils/Pausable.sol";
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 
 /// @title StakingRewards
@@ -15,7 +16,7 @@ import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 ///         mutates any balance (the correctness-critical ordering), so a
 ///         staker's accrual is always computed against the balance it held
 ///         while the reward was streaming.
-contract StakingRewards is ReentrancyGuard, Ownable {
+contract StakingRewards is ReentrancyGuard, Ownable, Pausable {
     using SafeERC20 for IERC20;
 
     // --------------------------------------------------------------------- //
@@ -109,21 +110,36 @@ contract StakingRewards is ReentrancyGuard, Ownable {
 
     /// @dev Checkpoints the global accumulator and, when `account` is set, the
     ///      account's owed rewards. MUST run before any balance change.
+    /// @dev Storage reads are cached to a single SLOAD each; the accrual delta
+    ///      is computed once and reused for the global accounting, the stored
+    ///      accumulator, and the account settlement (behaviour is identical to
+    ///      the naive `rewardPerToken()`/`earned()` form).
     modifier updateReward(address account) {
+        uint256 ts = _totalSupply;
         uint256 rptBefore = rewardPerTokenStored;
-        uint256 rpt = rewardPerToken();
-        rewardPerTokenStored = rpt;
+        uint256 applicable = lastTimeRewardApplicable();
 
-        // Global bookkeeping: whatever the accumulator advanced by, times the
-        // supply it was streaming to, is what just vested to stakers.
-        if (_totalSupply != 0) {
-            accountedRewards += Math.mulDiv(rpt - rptBefore, _totalSupply, 1e18);
+        uint256 rpt = rptBefore;
+        if (ts != 0) {
+            uint256 elapsed = applicable - lastUpdateTime;
+            if (elapsed != 0) {
+                uint256 delta = Math.mulDiv(elapsed * rewardRate, 1e18, ts);
+                if (delta != 0) {
+                    rpt = rptBefore + delta;
+                    rewardPerTokenStored = rpt;
+                    // Global bookkeeping: whatever the accumulator advanced by,
+                    // times the supply it was streaming to, is what just vested.
+                    accountedRewards += Math.mulDiv(delta, ts, 1e18);
+                }
+            }
         }
 
-        lastUpdateTime = lastTimeRewardApplicable();
+        lastUpdateTime = applicable;
 
         if (account != address(0)) {
-            rewards[account] = earned(account);
+            // Inline of `earned(account)`; rpt is already up to date.
+            rewards[account] =
+                Math.mulDiv(_balances[account], rpt - userRewardPerTokenPaid[account], 1e18) + rewards[account];
             userRewardPerTokenPaid[account] = rpt;
         }
         _;
@@ -171,8 +187,20 @@ contract StakingRewards is ReentrancyGuard, Ownable {
     /// @notice Reward tokens that are committed to stakers and must not be
     ///         recovered: everything accrued-but-unclaimed plus the remaining
     ///         future stream of the active period.
+    /// @dev    Folds in accrual that has streamed since the last checkpoint, so
+    ///         the figure matches what `recoverERC20` enforces (it checkpoints
+    ///         first). A stale, un-checkpointed read of the raw storage would
+    ///         understate the reserve.
     function reservedRewards() public view returns (uint256) {
-        uint256 accruedUnclaimed = accountedRewards - rewardsPaid;
+        uint256 accounted = accountedRewards;
+        uint256 ts = _totalSupply;
+        if (ts != 0) {
+            uint256 delta = rewardPerToken() - rewardPerTokenStored;
+            if (delta != 0) {
+                accounted += Math.mulDiv(delta, ts, 1e18);
+            }
+        }
+        uint256 accruedUnclaimed = accounted - rewardsPaid;
         uint256 future;
         if (block.timestamp < periodFinish) {
             future = rewardRate * (periodFinish - block.timestamp);
@@ -180,12 +208,24 @@ contract StakingRewards is ReentrancyGuard, Ownable {
         return accruedUnclaimed + future;
     }
 
+    /// @notice Reward tokens the owner may currently sweep with `recoverERC20`:
+    ///         the live balance in excess of everything reserved for stakers.
+    ///         This is exactly the cap `recoverERC20` enforces for the reward
+    ///         token.
+    function recoverableRewardSurplus() external view returns (uint256) {
+        uint256 balance = rewardsToken.balanceOf(address(this));
+        uint256 reserved = reservedRewards();
+        return balance > reserved ? balance - reserved : 0;
+    }
+
     // --------------------------------------------------------------------- //
     //                            Staker actions                             //
     // --------------------------------------------------------------------- //
 
     /// @notice Stake `amount` of the staking token.
-    function stake(uint256 amount) external nonReentrant updateReward(msg.sender) {
+    /// @dev Blocked while paused; withdraw / getReward / exit are never paused
+    ///      so stakers can always retrieve principal and rewards.
+    function stake(uint256 amount) external nonReentrant whenNotPaused updateReward(msg.sender) {
         if (amount == 0) revert ZeroAmount();
         _totalSupply += amount;
         _balances[msg.sender] += amount;
@@ -230,6 +270,23 @@ contract StakingRewards is ReentrancyGuard, Ownable {
     ///         enforces the classic solvency check: the contract must hold at
     ///         least `rewardRate * rewardsDuration` reward tokens.
     function notifyRewardAmount(uint256 reward) external onlyOwner updateReward(address(0)) {
+        _notify(reward);
+    }
+
+    /// @notice Like `notifyRewardAmount`, but pulls `reward` tokens from the
+    ///         caller in the same call. Safer funding: it closes the
+    ///         fund-then-notify race where a plain `notifyRewardAmount` could
+    ///         pass its balance check against tokens that were only transiently
+    ///         (e.g. flash-loaned) in the contract. Requires the caller to have
+    ///         approved this contract for `reward` of the reward token.
+    function notifyRewardAmountFrom(uint256 reward) external onlyOwner nonReentrant updateReward(address(0)) {
+        rewardsToken.safeTransferFrom(msg.sender, address(this), reward);
+        _notify(reward);
+    }
+
+    /// @dev Sets/extends the reward stream and enforces the solvency check.
+    ///      Assumes the reward tokens are already held by the contract.
+    function _notify(uint256 reward) internal {
         if (block.timestamp >= periodFinish) {
             rewardRate = reward / rewardsDuration;
         } else {
@@ -248,6 +305,17 @@ contract StakingRewards is ReentrancyGuard, Ownable {
         lastUpdateTime = block.timestamp;
         periodFinish = block.timestamp + rewardsDuration;
         emit RewardAdded(reward, periodFinish);
+    }
+
+    /// @notice Emergency stop: block new stakes. Withdrawals, reward claims and
+    ///         `exit` remain open, so stakers can always leave.
+    function pause() external onlyOwner {
+        _pause();
+    }
+
+    /// @notice Lift the emergency stop and allow staking again.
+    function unpause() external onlyOwner {
+        _unpause();
     }
 
     /// @notice Set the reward period length. Only allowed while no period runs.

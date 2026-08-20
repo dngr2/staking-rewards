@@ -5,6 +5,8 @@ import {Test} from "forge-std/Test.sol";
 import {StakingRewards} from "../src/StakingRewards.sol";
 import {MockERC20} from "./mocks/MockERC20.sol";
 import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
+import {Pausable} from "@openzeppelin/contracts/utils/Pausable.sol";
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 
 contract StakingRewardsTest is Test {
     StakingRewards internal sr;
@@ -327,5 +329,176 @@ contract StakingRewardsTest is Test {
         vm.prank(alice);
         vm.expectRevert(StakingRewards.ZeroAmount.selector);
         sr.stake(0);
+    }
+
+    // ------------------------------ pause -------------------------------- //
+
+    function test_pause_blocksStake() public {
+        vm.prank(owner);
+        sr.pause();
+        vm.prank(alice);
+        vm.expectRevert(Pausable.EnforcedPause.selector);
+        sr.stake(100 ether);
+    }
+
+    function test_pause_stillAllowsWithdrawGetRewardExit() public {
+        // Stake and accrue before pausing.
+        _stake(alice, 100 ether);
+        _stake(bob, 100 ether);
+        _fundAndNotify(REWARD);
+        vm.warp(T0 + DURATION / 2);
+
+        vm.prank(owner);
+        sr.pause();
+
+        // Withdraw works while paused.
+        vm.prank(alice);
+        sr.withdraw(50 ether);
+        assertEq(sr.balanceOf(alice), 50 ether, "withdraw blocked by pause");
+
+        // getReward works while paused.
+        uint256 aBefore = reward.balanceOf(alice);
+        vm.prank(alice);
+        sr.getReward();
+        assertGt(reward.balanceOf(alice) - aBefore, 0, "getReward blocked by pause");
+
+        // exit (withdraw + getReward) works while paused.
+        vm.prank(bob);
+        sr.exit();
+        assertEq(sr.balanceOf(bob), 0, "exit blocked by pause");
+        assertEq(staking.balanceOf(bob), 1_000 ether, "bob principal not returned");
+    }
+
+    function test_pause_onlyOwner() public {
+        vm.prank(alice);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, alice));
+        sr.pause();
+    }
+
+    function test_unpause_restoresStake() public {
+        vm.prank(owner);
+        sr.pause();
+        vm.prank(owner);
+        sr.unpause();
+        _stake(alice, 100 ether);
+        assertEq(sr.balanceOf(alice), 100 ether, "stake not restored after unpause");
+    }
+
+    // ---------------------- notifyRewardAmountFrom ----------------------- //
+
+    function test_notifyFrom_pullsAndSetsRate() public {
+        // Owner holds the reward tokens and approves the pool; no pre-funding.
+        reward.mint(owner, REWARD);
+        vm.prank(owner);
+        reward.approve(address(sr), REWARD);
+
+        uint256 poolBefore = reward.balanceOf(address(sr));
+        vm.prank(owner);
+        sr.notifyRewardAmountFrom(REWARD);
+
+        assertEq(reward.balanceOf(address(sr)) - poolBefore, REWARD, "tokens not pulled");
+        assertEq(reward.balanceOf(owner), 0, "owner not debited");
+        assertEq(sr.rewardRate(), REWARD / DURATION, "rate wrong");
+        assertEq(sr.periodFinish(), T0 + DURATION, "finish wrong");
+    }
+
+    function test_notifyFrom_accruesLikePlainNotify() public {
+        _stake(alice, 100 ether);
+        reward.mint(owner, REWARD);
+        vm.prank(owner);
+        reward.approve(address(sr), REWARD);
+        vm.prank(owner);
+        sr.notifyRewardAmountFrom(REWARD);
+
+        vm.warp(T0 + DURATION);
+        uint256 e = sr.earned(alice);
+        assertLe(e, REWARD, "earned exceeds funded");
+        assertApproxEqAbs(e, REWARD, 1e6, "earned not ~full reward");
+    }
+
+    function test_notifyFrom_revertsWithoutApproval() public {
+        reward.mint(owner, REWARD);
+        // No approval given.
+        vm.prank(owner);
+        vm.expectRevert();
+        sr.notifyRewardAmountFrom(REWARD);
+    }
+
+    function test_notifyFrom_onlyOwner() public {
+        reward.mint(alice, REWARD);
+        vm.prank(alice);
+        reward.approve(address(sr), REWARD);
+        vm.prank(alice);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, alice));
+        sr.notifyRewardAmountFrom(REWARD);
+    }
+
+    function test_notifyFrom_atomicWhenUnderfunded() public {
+        // The pulling variant can only ever back its own stream with tokens it
+        // actually pulled, so an under-funded caller fails at the transfer and
+        // the whole call reverts atomically: no rate, no period, no stray funds.
+        reward.mint(owner, REWARD / 2);
+        vm.prank(owner);
+        reward.approve(address(sr), type(uint256).max);
+
+        vm.prank(owner);
+        vm.expectRevert(); // ERC20InsufficientBalance from the pull
+        sr.notifyRewardAmountFrom(REWARD);
+
+        assertEq(reward.balanceOf(address(sr)), 0, "tokens leaked on revert");
+        assertEq(sr.rewardRate(), 0, "rate set on revert");
+        assertEq(sr.periodFinish(), 0, "period set on revert");
+    }
+
+    // -------------------- recoverableRewardSurplus ----------------------- //
+
+    function test_recoverableSurplus_matchesRecoverCap() public {
+        _stake(alice, 100 ether);
+        _fundAndNotify(REWARD);
+        // Add a surplus beyond the active period.
+        uint256 surplus = 5 ether;
+        reward.mint(address(sr), surplus);
+
+        vm.warp(T0 + DURATION / 2);
+
+        uint256 recoverable = sr.recoverableRewardSurplus();
+        // The whole recoverable amount can be swept; one wei more cannot.
+        vm.prank(owner);
+        sr.recoverERC20(address(reward), owner, recoverable);
+        assertEq(reward.balanceOf(owner), recoverable, "surplus not swept");
+
+        vm.prank(owner);
+        vm.expectRevert(StakingRewards.InsufficientUnallocatedRewards.selector);
+        sr.recoverERC20(address(reward), owner, 1);
+
+        assertEq(sr.recoverableRewardSurplus(), 0, "surplus not drained to zero");
+    }
+
+    function test_recoverableSurplus_zeroWhenFullyReserved() public {
+        _stake(alice, 100 ether);
+        _fundAndNotify(REWARD);
+        // Everything funded backs the active stream; only sub-wei dust is free.
+        assertLt(sr.recoverableRewardSurplus(), 1e6, "unexpected surplus");
+    }
+
+    function test_recoverableSurplus_foldsLiveAccrual() public {
+        // A cold read of the reserve must include rewards that have streamed
+        // since the last checkpoint, so the surplus view never overstates what
+        // recover would actually allow.
+        _stake(alice, 100 ether);
+        _fundAndNotify(REWARD);
+        reward.mint(address(sr), 5 ether);
+
+        // Move deep into the period without any checkpoint.
+        vm.warp(T0 + DURATION);
+
+        uint256 viewSurplus = sr.recoverableRewardSurplus();
+        // recoverERC20 checkpoints first; the amount it permits must equal the
+        // view (no more, no less than the surplus over everything owed).
+        vm.prank(owner);
+        sr.recoverERC20(address(reward), owner, viewSurplus);
+        vm.prank(owner);
+        vm.expectRevert(StakingRewards.InsufficientUnallocatedRewards.selector);
+        sr.recoverERC20(address(reward), owner, 1);
     }
 }

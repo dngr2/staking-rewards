@@ -72,6 +72,21 @@ contract Handler is Test {
         }
     }
 
+    function notifyFrom(uint256 amount) external {
+        // Exercise the pulling variant: mint to the handler, approve, notify.
+        // Tokens land in the pool only if the call succeeds, so the ghost is
+        // bumped inside the try (atomic funding).
+        amount = bound(amount, DURATION, 1_000_000 ether);
+        reward.mint(address(this), amount);
+        reward.approve(address(sr), amount);
+        try sr.notifyRewardAmountFrom(amount) {
+            totalFunded += amount;
+        } catch {
+            // Reverted: no tokens moved (transferFrom + notify are atomic), so
+            // the ghost stays unchanged and the balance is unaffected.
+        }
+    }
+
     function warp(uint256 dt) external {
         dt = bound(dt, 1, 10 days);
         vm.warp(block.timestamp + dt);
@@ -112,12 +127,13 @@ contract StakingRewardsInvariantTest is StdInvariant, Test {
 
         targetContract(address(handler));
 
-        bytes4[] memory selectors = new bytes4[](5);
+        bytes4[] memory selectors = new bytes4[](6);
         selectors[0] = handler.stake.selector;
         selectors[1] = handler.withdraw.selector;
         selectors[2] = handler.getReward.selector;
         selectors[3] = handler.notify.selector;
         selectors[4] = handler.warp.selector;
+        selectors[5] = handler.notifyFrom.selector;
         targetSelector(FuzzSelector({addr: address(handler), selectors: selectors}));
     }
 
